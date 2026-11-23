@@ -9,6 +9,7 @@ export type IHtmlProgressTracker = IProgressTracker & IDisposable & {
     getPercentage(url: string, target: Element | number | { tagName: string, tagIndex: number }): Promise<number>;
     /**
      * Recalculate progress and emit ProgressChange when the user has changed position.
+     * @param immediately When true, update now. Otherwise debounce for continuous scroll and page turns.
      */
-    notifyProgressChange(): void;
+    notifyProgressChange(immediately?: boolean): void;
 };

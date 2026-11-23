@@ -22,7 +22,11 @@ export class HtmlProgressTracker implements IHtmlProgressTracker {
     ) {
         this.logger = owner.loggerFactory.getLogger(this.constructor.name);
     }
-    notifyProgressChange(): void {
+    notifyProgressChange(immediately?: boolean): void {
+        if (immediately) {
+            void this.updateProgress();
+            return;
+        }
         this.delayUpdateProgress();
     }
 

@@ -77,6 +77,7 @@ export class PdfRenderer extends PdfDocumentsProvider implements IPdfRenderer {
             this.owner.options.calcScrollDirection,
             async (state, e) => {
                 this.owner.events.emit(EventNames.ReaderDebounceScroll, state, e);
+                this.progressTracker.updateFromPageChange();
             },
             (e: Event) => {
                 if (this.owner.onProgressChangeGuard) {

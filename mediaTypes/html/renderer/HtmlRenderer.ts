@@ -14,7 +14,8 @@ import { HtmlOptions } from "../HtmlOptions";
 import { IHtmlProgressTracker } from "./progress/IHtmlIProgressTracker";
 import { IHtmlRendererLayout } from "./layout/IHtmlRendererLayout";
 import { HtmlRendererLayout } from "./layout/HtmlRendererLayout";
-import { resolveHtmlTextDirection } from "./layout/resolveLayoutRoute";
+import { getLayoutGeometry, resolveHtmlTextDirection } from "./layout/resolveLayoutRoute";
+import { shouldSetUserChangedProgress } from "../../../kernal/progress/userChangedProgress";
 import { HtmlStyleProvider } from "./style/HtmlStyleProvider";
 import { IHtmlDocument } from "./IHtmlDocument";
 import { HtmlThemeApplier } from "./style/HtmlThemeApplier";
@@ -215,6 +216,20 @@ export class HtmlRenderer extends HtmlDocumentsProvider implements IHtmlRenderer
         }
 
         await super.load(location, isReload);
+        if (this.shouldFlushProgressAfterLocate(location, isReload)) {
+            this.progressTracker.notifyProgressChange(true);
+        }
+    }
+
+    /**
+     * Page-mode jumps only transform the viewport, so they never emit PageChange.
+     * Scroll-mode mark jumps set suppressScroll and scroll after load returns.
+     */
+    private shouldFlushProgressAfterLocate(location: FileLocation | undefined, isReload?: boolean): boolean {
+        if (!location || !shouldSetUserChangedProgress(isReload, location.from)) {
+            return false;
+        }
+        return !(getLayoutGeometry(this.htmlOptions).flipMode == "scroll" && location.suppressScroll);
     }
 
     getFileParser(): IFileParser {
