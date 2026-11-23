@@ -12,6 +12,8 @@ import { IInternalUrlBuilder } from "../internalUrlBuilder/IInternalUrlBuilder";
 import { FilePackage, SpineFile } from "../../IFileParser";
 import { ILocale } from "../../i18n/ILocale";
 
+const FILE_HANDLE_READ_TIMEOUT_MS = 1500
+
 type BasicUrlParseResult = {
     mainUrl: string
     data?: ArrayBuffer
@@ -109,16 +111,7 @@ export class DefaultFileUrlParser implements IFileUrlParser {
                 }
 
                 if (options?.requireMaterializedFile) {
-                    if (checkIsAbsoluteUrl(fullUrl, true)) {
-                        data = await this.getDataFromNetworkUrl(fullUrl, options);
-                    }
-                    else {
-                        data = await this.getDataFromStringUrl(fullUrl, options);
-                        if (!data || data.byteLength == 0) {
-                            // Fall back to a network request
-                            data = await this.getDataFromNetworkUrl(fullUrl, options);
-                        }
-                    }
+                    data = await this.fetchFromUrl(fullUrl, options);
                     if (data) {
                         byteSource = new MemoryByteSource(data)
                     }
@@ -149,7 +142,7 @@ export class DefaultFileUrlParser implements IFileUrlParser {
             byteSource = loaded.byteSource
             requireCalculateFileSymbolCount = true;
         } else if (globalThis.FileSystemFileHandle && url instanceof globalThis.FileSystemFileHandle) {
-            const file = await url.getFile();
+            const file = await this.readFileHandle(url);
             const loaded = await this.loadBlobSource(file, options)
             data = loaded.data
             byteSource = loaded.byteSource
@@ -213,7 +206,31 @@ export class DefaultFileUrlParser implements IFileUrlParser {
         });
     }
 
-    protected async getDataFromNetworkUrl(url: string, options?: FileUrlParserOptions): Promise<ArrayBuffer> {
+    /**
+     * `getFile()` only returns a File. Edge can leave that call pending on a restored handle.
+     * Hosts override this when they read a handle another way.
+     */
+    protected readFileHandle(handle: FileSystemFileHandle): Promise<File> {
+        const pending = handle.getFile()
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                reject(new Error('Reading this file timed out. Please import it again.'))
+            }, FILE_HANDLE_READ_TIMEOUT_MS)
+            pending.then(
+                (file) => {
+                    clearTimeout(timer)
+                    resolve(file)
+                },
+                (error) => {
+                    clearTimeout(timer)
+                    reject(error)
+                },
+            )
+        })
+    }
+
+    /** Whole-file bytes. The core default is an HTTP request. Hosts override this for local paths. */
+    protected async fetchFromUrl(url: string, options?: FileUrlParserOptions): Promise<ArrayBuffer> {
         const headers = {}
         if (options?.authorizationKey && options?.authorizationValue) {
             headers[options?.authorizationKey] = options?.authorizationValue
@@ -229,10 +246,6 @@ export class DefaultFileUrlParser implements IFileUrlParser {
         });
 
         return data;
-    }
-
-    protected async getDataFromStringUrl(url: string, options?: FileUrlParserOptions): Promise<ArrayBuffer> {
-        return await this.getDataFromNetworkUrl(url, options);
     }
 
     private async formatUrl(url: string, options?: FileUrlParserOptions): Promise<string> {

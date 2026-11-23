@@ -31,6 +31,57 @@ describe('byte source', () => {
         expect(await result.byteSource?.read(1, 4)).toEqual(bytes.slice(1, 4))
     })
 
+    it('reads a file handle without waiting out the timeout', async () => {
+        class Handle {
+            getFile = vi.fn(async () => new File([bytes], 'book.epub'))
+        }
+        vi.stubGlobal('FileSystemFileHandle', Handle)
+        const handle = new Handle()
+        const result = await createParser().parse(handle)
+        expect(handle.getFile).toHaveBeenCalledOnce()
+        expect(result.data).toBeUndefined()
+        expect(result.byteSource).toBeInstanceOf(BlobByteSource)
+        expect(result.byteSource?.size).toBe(bytes.byteLength)
+    })
+
+    it('uses a subclass readFileHandle instead of the handle itself', async () => {
+        class Handle {
+            getFile = vi.fn(async () => new File([bytes], 'book.epub'))
+        }
+        vi.stubGlobal('FileSystemFileHandle', Handle)
+        const replacement = new File([Uint8Array.from([7, 8, 9])], 'other.epub')
+        const locale = { getText: (_key: string, fallback?: string) => fallback ?? '' } as ILocale
+        const internalUrlBuilder = { getAbsoluteUrl: async (url: string) => url } as IInternalUrlBuilder
+        class CustomParser extends DefaultFileUrlParser {
+            protected override readFileHandle(): Promise<File> {
+                return Promise.resolve(replacement)
+            }
+        }
+        const handle = new Handle()
+        const result = await new CustomParser(new HttpClient(), internalUrlBuilder, locale).parse(handle)
+        expect(handle.getFile).not.toHaveBeenCalled()
+        expect(result.byteSource?.size).toBe(3)
+        expect(await result.byteSource?.read(0, 3)).toEqual(Uint8Array.from([7, 8, 9]))
+    })
+
+    it('stops waiting when a file handle never returns', async () => {
+        class Handle {
+            getFile = () => new Promise<File>(() => {})
+        }
+        vi.stubGlobal('FileSystemFileHandle', Handle)
+        vi.useFakeTimers()
+        try {
+            const pending = createParser().parse(new Handle())
+            const assertion = expect(pending).rejects.toThrow(
+                'Reading this file timed out. Please import it again.',
+            )
+            await vi.advanceTimersByTimeAsync(1500)
+            await assertion
+        } finally {
+            vi.useRealTimers()
+        }
+    })
+
     it('materializes a blob only when requireMaterializedFile is set', async () => {
         const blob = new Blob([bytes])
         const result = await createParser().parse(blob, { requireMaterializedFile: true })
