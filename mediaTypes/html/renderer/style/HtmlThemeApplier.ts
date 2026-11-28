@@ -66,7 +66,6 @@ export class HtmlThemeApplier implements IHtmlThemeApplier {
         documentElement.style.setProperty(Theme.ContentTextColor, theme.contentTextColor);
         documentElement.style.setProperty(Theme.CodeblockBackgroundColor, theme.codeblockBackgroundColor);
         documentElement.style.setProperty(Theme.SelectionBackground, theme.selectionBackground);
-        documentElement.style.setProperty(Theme.SelectionColor, theme.selectionColor);
         documentElement.style.setProperty(Theme.ColumnRuleColor, theme.columnRuleColor);
         documentElement.style.setProperty(Theme.ScrollbarThumbColor, theme.scrollbarThumbColor);
         documentElement.style.setProperty(Theme.ScrollbarThumbHoverColor, theme.scrollbarThumbHoverColor);
@@ -84,6 +83,28 @@ export class HtmlThemeApplier implements IHtmlThemeApplier {
                 }
             }
         }
+        this.applySelectionColor(documentElement, theme);
+    }
+
+    /** `inherit` as a custom property value freezes the Edge Styles pane on the iframe root. */
+    private applySelectionColor(documentElement: HTMLElement, theme: Theme): void {
+        if (this.usesInheritedSelectionColor(theme)) {
+            documentElement.style.removeProperty(Theme.SelectionColor);
+            return;
+        }
+        documentElement.style.setProperty(Theme.SelectionColor, theme.selectionColor.trim());
+    }
+
+    private usesInheritedSelectionColor(theme: Theme): boolean {
+        const selectionColor = theme.selectionColor?.trim() ?? "";
+        return selectionColor.length === 0 || selectionColor.toLowerCase() === "inherit";
+    }
+
+    private selectionColorCss(theme: Theme): string {
+        if (this.usesInheritedSelectionColor(theme)) {
+            return "inherit";
+        }
+        return `var(${Theme.SelectionColor})`;
     }
 
     private async ensureHolderClasses(contentContainer: HTMLElement): Promise<void> {
@@ -155,7 +176,7 @@ export class HtmlThemeApplier implements IHtmlThemeApplier {
         injectCssContent(documentElement, preBackgroundCss, true, this.preBackgroundCssId);
 
         let dynamicCss = "";
-        dynamicCss += `::selection{background:var(${Theme.SelectionBackground});color:var(${Theme.SelectionColor});}`;
+        dynamicCss += `::selection{background:var(${Theme.SelectionBackground});color:${this.selectionColorCss(theme)};}`;
 
         dynamicCss += "@keyframes bg {";
         dynamicCss += "0% {background: transparent;}";
