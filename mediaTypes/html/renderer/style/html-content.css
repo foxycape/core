@@ -134,22 +134,9 @@ section {
     max-width: 100%;
 }
 
-/* Physical column box, not CSS column-width (vertical page remaps that to page height). */
-.columns-layout>body * {
-    max-width: var(--column-box-width, var(--column-width, 100%));
-}
-
-/* remove body margin, for some old mobile columns layout is not correct */
-.columns-layout>body {
-    max-height: none !important;
-    max-width: none !important;
-    margin: 0px !important;
-    position: static !important;
-}
-
-.columns-layout :lang(zh),
-.columns-layout :lang(ja),
-.columns-layout :lang(ko) {
+html[class*="content-page-"] :lang(zh),
+html[class*="content-page-"] :lang(ja),
+html[class*="content-page-"] :lang(ko) {
     widows: 1;
     orphans: 1;
 }
