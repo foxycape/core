@@ -81,7 +81,8 @@ export class HtmlElementLocator implements IHtmlElementLocator {
                 pageNumber = await doc.getPageNumber(target);
             }
         }
-        if (compareTagName(target.tagName, "BODY")||target.ownerDocument.body.firstElementChild==target) {
+        const atDocumentEdge = compareTagName(target.tagName, "BODY") || target.ownerDocument.body.firstElementChild == target;
+        if (atDocumentEdge && !(location.textOffset > 0)) {
             isDocumentStart = true;
         }
         return { target, pageNumber, isDocumentStart };

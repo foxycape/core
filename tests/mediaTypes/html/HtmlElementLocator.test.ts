@@ -40,6 +40,61 @@ describe('HtmlElementLocator symbol unit', () => {
     })
 })
 
+describe('HtmlElementLocator document start', () => {
+    const locator = new HtmlElementLocator({
+        fileParser: { symbolMeasure: defaultHtmlSymbolMeasure },
+    } as never)
+
+    const createBodyDoc = (html: string) => {
+        const parsed = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html')
+        return {
+            body: parsed.body,
+            doc: {
+                getContentContainer: () => parsed.body,
+                getNumberOfPages: async () => 1,
+                getPageNumber: async () => 1,
+            } as unknown as IHtmlDocument,
+        }
+    }
+
+    it('treats body with textOffset 0 as the chapter start', async () => {
+        const { body, doc } = createBodyDoc('<p>Hello keyword later</p>')
+        const location = new FileLocation('chapter.xhtml')
+        location.tagName = 'body'
+        location.tagIndex = 0
+        location.textOffset = 0
+
+        const result = await locator.locateElement(doc, location, { flipMode: 'scroll' } as HtmlOptions)
+        expect(result.target).toBe(body)
+        expect(result.isDocumentStart).toBe(true)
+    })
+
+    it('keeps a positive body textOffset off the chapter start', async () => {
+        const { body, doc } = createBodyDoc('<p>Hello keyword later</p>')
+        const location = new FileLocation('chapter.xhtml')
+        location.tagName = 'body'
+        location.tagIndex = 0
+        location.textOffset = (body.textContent ?? '').indexOf('keyword')
+
+        const result = await locator.locateElement(doc, location, { flipMode: 'scroll' } as HtmlOptions)
+        expect(result.target).toBe(body)
+        expect(location.textOffset).toBeGreaterThan(0)
+        expect(result.isDocumentStart).toBe(false)
+    })
+
+    it('keeps a positive textOffset on the first child off the chapter start', async () => {
+        const { body, doc } = createBodyDoc('<p>Hello keyword later</p>')
+        const location = new FileLocation('chapter.xhtml')
+        location.tagName = 'p'
+        location.tagIndex = 0
+        location.textOffset = 6
+
+        const result = await locator.locateElement(doc, location, { flipMode: 'scroll' } as HtmlOptions)
+        expect(result.target).toBe(body.firstElementChild)
+        expect(result.isDocumentStart).toBe(false)
+    })
+})
+
 describe('HtmlElementLocator page unit', () => {
     const locator = new HtmlElementLocator({
         fileParser: { symbolMeasure: defaultHtmlSymbolMeasure },
