@@ -640,7 +640,7 @@ export class HtmlImageLoader implements IHtmlImageLoader {
             : element as HTMLImageElement;
         if (targetElement !== element) {
             this.clearPercentageSizeAttributes(targetElement);
-            this.clearForcedImageSize(element);
+            this.clearForcedImageSize(element as HTMLElement);
         }
         this.clearForcedImageSize(targetElement);
         const { width, height } = this.getImageIntrinsicSize(element);
