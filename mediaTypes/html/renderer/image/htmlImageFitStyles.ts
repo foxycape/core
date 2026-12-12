@@ -14,15 +14,16 @@ const heightRatio = `var(${Var.MaxImageHeightRatio})`;
  * physical column. `--column-width` is the CSS inline size and must not be used —
  * vertical page mode remaps it to page height, which overshoots and gets clipped.
  */
-export const getImageFitStyles = (width: number, height: number) => {
+export const getImageFitStyles = (width: number, height: number, preferIntrinsicRatio = false) => {
     const widthValue = `min(calc(100% * ${widthRatio}),calc(${boxWidth} * ${widthRatio}))`;
     const maxHeightValue = `min(${height}px,${boxHeight},calc(${boxWidth} / ${width} * ${height}))`;
+    const aspectRatio = preferIntrinsicRatio ? `auto ${width} / ${height}` : `${width} / ${height}`;
     return {
         width: widthValue,
         height: "auto",
         "max-width": widthValue,
         "max-height": maxHeightValue,
-        "aspect-ratio": `${width} / ${height}`,
+        "aspect-ratio": aspectRatio,
         "object-fit": "contain",
     };
 };

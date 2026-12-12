@@ -504,7 +504,7 @@ export class HtmlImageLoader implements IHtmlImageLoader {
         } else {
             targetElement.style.removeProperty(ContentLayoutCssVariableNames.MaxImageWidthRatio);
         }
-        applyStyles(targetElement, getImageFitStyles(width, height), isSvgShell);
+        applyStyles(targetElement, getImageFitStyles(width, height, !isSvgShell), isSvgShell);
         if (!isSvgShell) {
             return;
         }

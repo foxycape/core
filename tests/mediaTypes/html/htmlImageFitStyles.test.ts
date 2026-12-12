@@ -8,6 +8,7 @@ describe('htmlImageFitStyles', () => {
         expect(styles['max-width']).toBe(styles.width)
         expect(styles['max-height']).toBe('min(400px,var(--column-box-height),calc(var(--column-box-width) / 800 * 400))')
         expect(styles['aspect-ratio']).toBe('800 / 400')
+        expect(getImageFitStyles(800, 400, true)['aspect-ratio']).toBe('auto 800 / 400')
         expect(styles.width).not.toContain('--column-width)')
         expect(styles['max-height']).not.toContain('--column-width)')
     })
