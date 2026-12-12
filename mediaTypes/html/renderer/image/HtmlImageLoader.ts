@@ -27,6 +27,30 @@ import errorImageUrl from "./error-image.png";
 import { IHtmlImageLoader, ImageElement, ImageSizeDescriptor } from "./IHtmlImageLoader";
 import { createHtmlPlaceholderImageUrl, isHtmlPlaceholderImageUrl } from "./htmlImagePlaceholderUrl";
 import { getImageFitStyles, getImageForcedHeightCss, getImageHeightRatioExpr } from "./htmlImageFitStyles";
+import { createDownscaledImageBlob } from "./displayDecodeBitmap";
+import {
+    DISPLAY_BITMAP_ATTR,
+    DISPLAY_EDGE_ATTR,
+    DISPLAY_GENERATION_ATTR,
+    DISPLAY_NEEDED_ATTR,
+    canDownscaleImageMime,
+    canonicalImageMime,
+    clampDevicePixelRatio,
+    planDisplayDecode,
+    type DisplayDecodePlan,
+    shouldReloadDisplayBitmap,
+    sniffImageMime,
+} from "./displayDecodeSize";
+
+const DISPLAY_WIDTH_ATTR = "data-display-width";
+const DISPLAY_HEIGHT_ATTR = "data-display-height";
+const SVG_USER_VIEWBOX_ATTR = "data-svg-view-box";
+const SVG_USER_WIDTH_ATTR = "data-svg-image-width";
+const SVG_USER_HEIGHT_ATTR = "data-svg-image-height";
+const SVG_USER_X_ATTR = "data-svg-image-x";
+const SVG_USER_Y_ATTR = "data-svg-image-y";
+const SVG_SHELL_WIDTH_ATTR = "data-svg-shell-width";
+const SVG_SHELL_HEIGHT_ATTR = "data-svg-shell-height";
 
 const SVG_STYLE_CLASS = "lhx-svg";
 const PRELOAD_IMAGE_COUNT = 5;
@@ -53,6 +77,29 @@ const collectImageElements = (root: Document | Element): ImageElement[] => {
 
 const isSvgImageElement = (element: Element) => compareTagName(element.tagName, "IMAGE");
 
+const isSingleImageSvg = (svg: Element) => {
+    const graphics = [...svg.children].filter((child) => {
+        const name = child.tagName.toLowerCase();
+        return name !== "title" && name !== "desc" && name !== "metadata";
+    });
+    return graphics.length === 1 && compareTagName(graphics[0].tagName, "IMAGE");
+};
+
+const readSvgUserLength = (value: string | null): number => {
+    if (!value) {
+        return 0;
+    }
+    const trimmed = value.trim();
+    if (!trimmed || trimmed.includes("%")) {
+        return 0;
+    }
+    if (/[a-z]/i.test(trimmed) && !trimmed.toLowerCase().endsWith("px")) {
+        return 0;
+    }
+    const parsed = parseNumber(trimmed, 0);
+    return parsed > 0 ? parsed : 0;
+};
+
 const applyStyles = (element: Element, styles: Record<string, string>, important = false) => {
     const style = (element as HTMLElement | SVGElement).style;
     if (!style) {
@@ -70,6 +117,7 @@ const applyStyles = (element: Element, styles: Record<string, string>, important
 export class HtmlImageLoader implements IHtmlImageLoader {
     private readonly documentImageSizeMaps = new Map<IDocument, Map<string, ImageSizeDescriptor>>();
     private readonly blobUrls = new Map<IDocument, string[]>();
+    private readonly pendingDisplayUrls = new Set<string>();
     private readonly events: IEventEmitter;
     private readonly logger: ILogger;
     private isDisposed = false;
@@ -443,7 +491,44 @@ export class HtmlImageLoader implements IHtmlImageLoader {
         }
         targetElement.setAttribute("width", `${width}`);
         targetElement.setAttribute("height", `${height}`);
-        applyStyles(targetElement, getImageFitStyles(width, height));
+        this.applyFittedImageStyles(targetElement, image, width, height);
+    }
+
+    private applyFittedImageStyles(targetElement: HTMLElement, image: ImageElement, width: number, height: number) {
+        const isSvgShell = compareTagName(targetElement.tagName, "SVG");
+        if (isSvgShell) {
+            this.ensureSvgViewBox(targetElement, image, width, height);
+        }
+        if (this.isOnlyImageInDocument(image)) {
+            targetElement.style.setProperty(ContentLayoutCssVariableNames.MaxImageWidthRatio, "1");
+        } else {
+            targetElement.style.removeProperty(ContentLayoutCssVariableNames.MaxImageWidthRatio);
+        }
+        applyStyles(targetElement, getImageFitStyles(width, height), isSvgShell);
+        if (!isSvgShell) {
+            return;
+        }
+        if (image.getAttribute(DISPLAY_BITMAP_ATTR) === "true") {
+            this.fitSvgToDisplayBitmap(image);
+            this.pinSvgBitmapFrame(targetElement, image);
+            return;
+        }
+        this.restoreSvgUserBox(image);
+    }
+
+    private ensureSvgViewBox(svg: Element, image: ImageElement, width: number, height: number) {
+        if (!isNullOrWhiteSpace(svg.getAttribute("viewBox"))) {
+            return;
+        }
+        const userWidth = readSvgUserLength(image.getAttribute("width"));
+        const userHeight = readSvgUserLength(image.getAttribute("height"));
+        const hasUserSize = userWidth > 0 && userHeight > 0;
+        const boxWidth = hasUserSize ? userWidth : width;
+        const boxHeight = hasUserSize ? userHeight : height;
+        if (boxWidth <= 0 || boxHeight <= 0) {
+            return;
+        }
+        svg.setAttribute("viewBox", `0 0 ${boxWidth} ${boxHeight}`);
     }
 
     private resetImageWidthHeight(image: ImageElement, columnWidth: number, columnHeight: number) {
@@ -463,11 +548,13 @@ export class HtmlImageLoader implements IHtmlImageLoader {
         const { columnWidth, columnHeight } = this.getColumnMetrics();
         const onlyImage = this.getOnlyImageInDocument(ownerDocument);
         if (onlyImage) {
-            this.handleOnlyOneImageInDocument(columnWidth, columnHeight, onlyImage);
+            this.handleOnlyOneImageInDocument(onlyImage);
+            await this.reloadChangedDisplayBitmaps(doc, [onlyImage]);
             await this.loadSingleImage(doc as IHtmlDocument, onlyImage);
             return;
         }
         const images = collectImageElements(ownerDocument);
+        await this.reloadChangedDisplayBitmaps(doc, images);
 
         if (!BrowserCapabilities.supportCssAspectRatio()) {
             for (const image of images) {
@@ -529,15 +616,10 @@ export class HtmlImageLoader implements IHtmlImageLoader {
         if (!onlyImage) {
             return;
         }
-        const { columnWidth, columnHeight } = this.getColumnMetrics();
-        this.handleOnlyOneImageInDocument(columnWidth, columnHeight, onlyImage);
+        this.handleOnlyOneImageInDocument(onlyImage);
     }
 
-    private handleOnlyOneImageInDocument(
-        columnWidth: number,
-        columnHeight: number,
-        element: ImageElement
-    ) {
+    private handleOnlyOneImageInDocument(element: ImageElement) {
         const ownerDocument = element.ownerDocument;
         const body = getDocumentBody(ownerDocument);
         if (!body) {
@@ -553,26 +635,28 @@ export class HtmlImageLoader implements IHtmlImageLoader {
         }, true);
 
         this.clearPercentageSizeAttributes(element);
-        let targetElement: HTMLElement = element as HTMLImageElement;
-        if (compareTagName(element.parentElement?.tagName, "SVG")) {
-            targetElement = element.parentElement;
+        const targetElement: HTMLElement = compareTagName(element.parentElement?.tagName, "SVG")
+            ? element.parentElement
+            : element as HTMLImageElement;
+        if (targetElement !== element) {
             this.clearPercentageSizeAttributes(targetElement);
-            applyStyles(element, {
-                width: "auto",
-                "max-width": `var(${ContentLayoutCssVariableNames.ColumnBoxWidth})`,
-                "max-height": columnHeight + "px",
-                display: "block",
-            }, true);
+            this.clearForcedImageSize(element);
         }
-        applyStyles(targetElement, {
-            width: "auto",
-            "max-width": `var(${ContentLayoutCssVariableNames.ColumnBoxWidth})`,
-            display: "block",
-        }, true);
+        this.clearForcedImageSize(targetElement);
+        const { width, height } = this.getImageIntrinsicSize(element);
+        if (width > 0 && height > 0) {
+            this.applyFittedImageStyles(targetElement, element, width, height);
+        }
         if (targetElement.parentElement) {
             targetElement.parentElement.style.textAlign = "center";
         }
-        this.resetImageHeight(element, columnWidth, columnHeight, 0.95, true);
+    }
+
+    private clearForcedImageSize(element: HTMLElement) {
+        element.style.removeProperty("width");
+        element.style.removeProperty("max-width");
+        element.style.removeProperty("height");
+        element.style.removeProperty("max-height");
     }
 
     private clearPercentageSizeAttributes(element: Element) {
@@ -685,6 +769,14 @@ export class HtmlImageLoader implements IHtmlImageLoader {
         return !!this.getOnlyImageInDocument(ownerDocument);
     }
 
+    private isOnlyImageInDocument(image: ImageElement): boolean {
+        const ownerDocument = image.ownerDocument;
+        if (!ownerDocument) {
+            return false;
+        }
+        return this.getOnlyImageInDocument(ownerDocument) === image;
+    }
+
     private checkIsInlineTag(node: Node) {
         const nodeName = node.nodeName;
         if (isNullOrWhiteSpace(nodeName)) {
@@ -795,6 +887,34 @@ export class HtmlImageLoader implements IHtmlImageLoader {
             ?? (element as ImageElement);
     }
 
+    private async reloadChangedDisplayBitmaps(doc: IDocument, images: ImageElement[]) {
+        for (const image of images) {
+            if (this.isDisposed) {
+                return;
+            }
+            if (!this.shouldReloadDisplayBitmap(image)) {
+                continue;
+            }
+            image.removeAttribute("data-load-state");
+            await this.loadSingleImage(doc as IHtmlDocument, image);
+        }
+    }
+
+    private shouldReloadDisplayBitmap(element: ImageElement) {
+        const loadState = element.getAttribute("data-load-state");
+        if (loadState !== "loaded" && loadState !== "loading") {
+            return false;
+        }
+        const plan = this.planElementDisplay(element);
+        if (!plan) {
+            return false;
+        }
+        const recordedEdge = parseNumber(element.getAttribute(DISPLAY_EDGE_ATTR), Number.NaN);
+        const wasDownscaled = element.getAttribute(DISPLAY_BITMAP_ATTR) === "true";
+        const recordedNeed = element.getAttribute(DISPLAY_NEEDED_ATTR) === "true";
+        return shouldReloadDisplayBitmap(recordedEdge, plan.longEdge, wasDownscaled, plan.downscale, recordedNeed);
+    }
+
     private async loadSingleImage(doc: IHtmlDocument, element: ImageElement): Promise<void> {
         if (!element || !doc || this.isDisposed) {
             return;
@@ -809,29 +929,55 @@ export class HtmlImageLoader implements IHtmlImageLoader {
             return;
         }
         element.setAttribute("data-load-state", "loading");
+        const generation = this.bumpDisplayGeneration(element);
         element.onload = () => {
+            if (!this.isDisplayGeneration(element, generation)) {
+                return;
+            }
             element.setAttribute("data-load-state", "loaded");
             this.applyOnlyOneImageStyles(element.ownerDocument);
         };
         element.onerror = () => {
+            if (!this.isDisplayGeneration(element, generation)) {
+                return;
+            }
             element.setAttribute("data-load-state", "fail");
         };
 
-        const imageUrl = await this.resolveLoadUrl(doc, originUrl, element);
-        if (this.isDisposed) {
-            this.revokeObjectURL(imageUrl, doc);
+        const imageUrl = await this.resolveLoadUrl(doc, originUrl, element, generation);
+        if (imageUrl == null || this.isDisposed || !this.isDisplayGeneration(element, generation)) {
+            if (imageUrl) {
+                this.pendingDisplayUrls.delete(imageUrl);
+                this.revokeObjectURL(imageUrl, doc);
+            }
             return;
         }
 
+        const usesDisplayBitmap = this.pendingDisplayUrls.delete(imageUrl);
+        this.releaseCurrentImageUrl(doc, element);
+        if (usesDisplayBitmap) {
+            element.setAttribute(DISPLAY_BITMAP_ATTR, "true");
+            element.setAttribute("data-display-url", imageUrl);
+            this.fitSvgToDisplayBitmap(element);
+        } else {
+            this.restoreSvgUserBox(element);
+        }
         if (compareTagName(element.tagName, "IMG")) {
             const imgElement = element as HTMLImageElement;
             imgElement.src = imageUrl;
             const ready = await this.waitForImageReady(imgElement);
+            if (!this.isDisplayGeneration(element, generation)) {
+                this.revokeObjectURL(imageUrl, doc);
+                this.forgetDisplayUrl(element, imageUrl);
+                return;
+            }
             if (!ready) {
                 this.revokeObjectURL(imageUrl, doc);
+                this.forgetDisplayUrl(element, imageUrl);
                 this.retryLoadAfterDecodeFailure(doc, imgElement, originUrl);
                 return;
             }
+            element.setAttribute("data-load-state", "loaded");
             this.applyOnlyOneImageStyles(element.ownerDocument);
             return;
         }
@@ -890,6 +1036,7 @@ export class HtmlImageLoader implements IHtmlImageLoader {
                 if (blob && blob.size > 0) {
                     const retryUrl = URL.createObjectURL(blob);
                     this.addBlobUrl(doc, retryUrl);
+                    this.clearDisplayBitmapMark(imgElement);
                     imgElement.src = retryUrl;
                 } else {
                     imgElement.src = errorImageUrl;
@@ -903,23 +1050,348 @@ export class HtmlImageLoader implements IHtmlImageLoader {
         }, 500);
     }
 
-    private async resolveLoadUrl(doc: IHtmlDocument, originUrl: string, element: ImageElement): Promise<string> {
+    private bumpDisplayGeneration(element: Element) {
+        const next = parseNumber(element.getAttribute(DISPLAY_GENERATION_ATTR), 0) + 1;
+        element.setAttribute(DISPLAY_GENERATION_ATTR, `${next}`);
+        return next;
+    }
+
+    private isDisplayGeneration(element: Element, generation: number) {
+        return parseNumber(element.getAttribute(DISPLAY_GENERATION_ATTR), 0) === generation;
+    }
+
+    private clearDisplayBitmapMark(element: Element) {
+        element.removeAttribute(DISPLAY_BITMAP_ATTR);
+    }
+
+    private forgetDisplayUrl(element: Element, url: string) {
+        this.pendingDisplayUrls.delete(url);
+        if (element.getAttribute("data-display-url") === url) {
+            element.removeAttribute("data-display-url");
+            this.clearDisplayBitmapMark(element);
+        }
+    }
+
+    private releaseCurrentImageUrl(doc: IHtmlDocument, element: Element) {
+        const tracked = element.getAttribute("data-display-url");
+        if (tracked) {
+            this.revokeObjectURL(tracked, doc);
+            element.removeAttribute("data-display-url");
+        }
+        this.clearDisplayBitmapMark(element);
+    }
+
+    private readDevicePixelRatio(element: Element) {
+        const ratio = element.ownerDocument?.defaultView?.devicePixelRatio;
+        return ratio ?? 1;
+    }
+
+    private readFontSize(element: Element) {
+        const view = element.ownerDocument?.defaultView;
+        const fontSize = view ? parseFloat(view.getComputedStyle(element).fontSize) : Number.NaN;
+        return Number.isFinite(fontSize) && fontSize > 0 ? fontSize : 16;
+    }
+
+    private readIntrinsicSize(element: ImageElement) {
+        const width = parseNumber(element.getAttribute("data-width"), 0);
+        const height = parseNumber(element.getAttribute("data-height"), 0);
+        if (width <= 0 || height <= 0) {
+            return null;
+        }
+        return { width, height };
+    }
+
+    private planElementDisplay(element: ImageElement): DisplayDecodePlan | null {
+        const intrinsic = this.readIntrinsicSize(element);
+        if (!intrinsic) {
+            return null;
+        }
+        let columnWidth = 0;
+        let columnHeight = 0;
+        try {
+            const metrics = this.getColumnMetrics();
+            columnWidth = metrics.columnWidth;
+            columnHeight = metrics.columnHeight;
+        } catch {
+            return null;
+        }
+        return planDisplayDecode({
+            intrinsicWidth: intrinsic.width,
+            intrinsicHeight: intrinsic.height,
+            columnWidth,
+            columnHeight,
+            maxImageWidthRatio: this.isOnlyImageInDocument(element) ? 1 : this.htmlOptions.maxImageWidthRatio,
+            maxImageHeightRatio: this.htmlOptions.maxImageHeightRatio,
+            devicePixelRatio: this.readDevicePixelRatio(element),
+            inline: element.getAttribute("data-inline-image") === "true",
+            fontSizePx: this.readFontSize(element),
+        });
+    }
+
+    private async readBlobMime(blob: Blob) {
+        const fromType = canonicalImageMime(blob.type || "");
+        if (fromType && fromType !== "application/octet-stream" && fromType !== "binary/octet-stream") {
+            return fromType;
+        }
+        try {
+            const bytes = new Uint8Array(await blob.slice(0, 64).arrayBuffer());
+            return sniffImageMime(bytes);
+        } catch {
+            return fromType;
+        }
+    }
+
+    private rememberIntrinsicSize(element: ImageElement, width: number, height: number) {
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        if (parseNumber(element.getAttribute("data-width"), 0) <= 0) {
+            element.setAttribute("data-width", `${width}`);
+            element.setAttribute("data-height", `${height}`);
+        }
+    }
+
+    private rememberDisplayEdge(element: Element, plan: DisplayDecodePlan) {
+        element.setAttribute(DISPLAY_EDGE_ATTR, `${plan.longEdge}`);
+        element.setAttribute(DISPLAY_NEEDED_ATTR, plan.downscale ? "true" : "false");
+        element.setAttribute(DISPLAY_WIDTH_ATTR, `${plan.width}`);
+        element.setAttribute(DISPLAY_HEIGHT_ATTR, `${plan.height}`);
+    }
+
+    private fitSvgToDisplayBitmap(element: ImageElement) {
+        if (!isSvgImageElement(element)) {
+            return;
+        }
+        const svg = element.parentElement;
+        if (!svg || !compareTagName(svg.tagName, "SVG") || !isSingleImageSvg(svg)) {
+            return;
+        }
+        const bitmapSize = this.readDisplayBitmapSize(element);
+        if (!bitmapSize) {
+            return;
+        }
+        const { width, height } = bitmapSize;
+        this.rememberSvgUserBox(svg, element);
+        element.setAttribute("width", `${width}`);
+        element.setAttribute("height", `${height}`);
+        this.zeroSvgImageOffset(element, "x", SVG_USER_X_ATTR);
+        this.zeroSvgImageOffset(element, "y", SVG_USER_Y_ATTR);
+        svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+    }
+
+    private pinSvgBitmapFrame(svg: HTMLElement, image: ImageElement) {
+        const bitmapSize = this.readDisplayBitmapSize(image);
+        if (!bitmapSize) {
+            return;
+        }
+        const frame = this.svgBitmapFrameSize(image, bitmapSize.width, bitmapSize.height);
+        svg.setAttribute("width", `${frame.width}`);
+        svg.setAttribute("height", `${frame.height}`);
+        svg.style.setProperty("width", `${frame.width}px`, "important");
+        svg.style.setProperty("height", `${frame.height}px`, "important");
+        svg.style.setProperty("max-width", `${frame.width}px`, "important");
+        svg.style.setProperty("max-height", `${frame.height}px`, "important");
+        svg.style.removeProperty("aspect-ratio");
+    }
+
+    private svgBitmapFrameSize(element: ImageElement, bitmapWidth: number, bitmapHeight: number) {
+        const devicePixelRatio = clampDevicePixelRatio(this.readDevicePixelRatio(element));
+        return {
+            width: Math.max(1, Math.round(bitmapWidth / devicePixelRatio)),
+            height: Math.max(1, Math.round(bitmapHeight / devicePixelRatio)),
+        };
+    }
+
+    private readDisplayBitmapSize(element: ImageElement) {
+        const width = parseNumber(element.getAttribute(DISPLAY_WIDTH_ATTR), 0);
+        const height = parseNumber(element.getAttribute(DISPLAY_HEIGHT_ATTR), 0);
+        if (width > 0 && height > 0) {
+            return { width, height };
+        }
+        if (element.getAttribute(DISPLAY_BITMAP_ATTR) !== "true") {
+            return null;
+        }
+        const plan = this.planElementDisplay(element);
+        if (!plan?.downscale) {
+            return null;
+        }
+        return { width: plan.width, height: plan.height };
+    }
+
+    private rememberSvgUserBox(svg: Element, image: Element) {
+        if (!svg.hasAttribute(SVG_USER_VIEWBOX_ATTR)) {
+            svg.setAttribute(SVG_USER_VIEWBOX_ATTR, svg.getAttribute("viewBox") ?? "");
+        }
+        if (!svg.hasAttribute(SVG_SHELL_WIDTH_ATTR)) {
+            svg.setAttribute(SVG_SHELL_WIDTH_ATTR, svg.getAttribute("width") ?? "");
+            svg.setAttribute(SVG_SHELL_HEIGHT_ATTR, svg.getAttribute("height") ?? "");
+        }
+        if (!image.hasAttribute(SVG_USER_WIDTH_ATTR)) {
+            image.setAttribute(SVG_USER_WIDTH_ATTR, image.getAttribute("width") ?? "");
+            image.setAttribute(SVG_USER_HEIGHT_ATTR, image.getAttribute("height") ?? "");
+        }
+    }
+
+    private zeroSvgImageOffset(image: Element, name: "x" | "y", savedName: string) {
+        const value = image.getAttribute(name);
+        if (value == null || readSvgUserLength(value) === 0) {
+            return;
+        }
+        if (!image.hasAttribute(savedName)) {
+            image.setAttribute(savedName, value);
+        }
+        image.setAttribute(name, "0");
+    }
+
+    private restoreSvgUserBox(element: ImageElement) {
+        if (!isSvgImageElement(element)) {
+            return;
+        }
+        const svg = element.parentElement;
+        if (!svg || !compareTagName(svg.tagName, "SVG") || !svg.hasAttribute(SVG_USER_VIEWBOX_ATTR)) {
+            return;
+        }
+        const viewBox = svg.getAttribute(SVG_USER_VIEWBOX_ATTR) ?? "";
+        if (viewBox) {
+            svg.setAttribute("viewBox", viewBox);
+        } else {
+            svg.removeAttribute("viewBox");
+        }
+        this.restoreSvgUserLength(element, "width", SVG_USER_WIDTH_ATTR);
+        this.restoreSvgUserLength(element, "height", SVG_USER_HEIGHT_ATTR);
+        this.restoreSvgUserLength(element, "x", SVG_USER_X_ATTR);
+        this.restoreSvgUserLength(element, "y", SVG_USER_Y_ATTR);
+        this.restoreSvgUserLength(svg, "width", SVG_SHELL_WIDTH_ATTR);
+        this.restoreSvgUserLength(svg, "height", SVG_SHELL_HEIGHT_ATTR);
+    }
+
+    private restoreSvgUserLength(element: Element, name: string, savedName: string) {
+        if (!element.hasAttribute(savedName)) {
+            return;
+        }
+        const saved = element.getAttribute(savedName) ?? "";
+        if (saved) {
+            element.setAttribute(name, saved);
+            return;
+        }
+        element.removeAttribute(name);
+    }
+
+    private async tryFetchImageBlob(url: string) {
+        try {
+            const response = await fetch(url);
+            if (!response.ok) {
+                return null;
+            }
+            const blob = await response.blob();
+            return blob.size > 0 ? blob : null;
+        } catch {
+            return null;
+        }
+    }
+
+    /**
+     * @returns a display blob URL when the reading bitmap was downscaled, otherwise null.
+     * The caller keeps the original URL in that case.
+     */
+    private async tryCreateDisplayUrl(
+        doc: IHtmlDocument,
+        blob: Blob,
+        element: ImageElement,
+        generation: number,
+    ): Promise<string | null> {
+        if (!this.isDisplayGeneration(element, generation)) {
+            return null;
+        }
+        const mime = await this.readBlobMime(blob);
+        if (!this.isDisplayGeneration(element, generation)) {
+            return null;
+        }
+        if (!canDownscaleImageMime(mime)) {
+            const kept = this.planElementDisplay(element);
+            if (kept) {
+                this.rememberDisplayEdge(element, kept);
+            }
+            return null;
+        }
+        let intrinsic = this.readIntrinsicSize(element);
+        if (!intrinsic) {
+            try {
+                const size = await getImageSize(blob);
+                this.rememberIntrinsicSize(element, size.width, size.height);
+                intrinsic = this.readIntrinsicSize(element);
+            } catch {
+                return null;
+            }
+        }
+        const plan = intrinsic ? this.planElementDisplay(element) : null;
+        if (!plan || !this.isDisplayGeneration(element, generation)) {
+            return null;
+        }
+        this.rememberDisplayEdge(element, plan);
+        if (!plan.downscale) {
+            return null;
+        }
+        const displayBlob = await createDownscaledImageBlob(blob, plan, mime);
+        if (!displayBlob || !this.isDisplayGeneration(element, generation)) {
+            if (this.isDisplayGeneration(element, generation)) {
+                element.setAttribute(DISPLAY_NEEDED_ATTR, "false");
+            }
+            return null;
+        }
+        const displayUrl = URL.createObjectURL(displayBlob);
+        if (!this.isDisplayGeneration(element, generation)) {
+            this.revokeObjectURL(displayUrl, doc);
+            return null;
+        }
+        this.addBlobUrl(doc, displayUrl);
+        this.pendingDisplayUrls.add(displayUrl);
+        return displayUrl;
+    }
+
+    private async resolveLoadUrl(
+        doc: IHtmlDocument,
+        originUrl: string,
+        element: ImageElement,
+        generation: number,
+    ): Promise<string | null> {
+        if (!this.isDisplayGeneration(element, generation)) {
+            return null;
+        }
         if (checkIsAbsoluteUrl(originUrl)) {
-            return originUrl;
+            const fetched = await this.tryFetchImageBlob(originUrl);
+            if (fetched && this.isDisplayGeneration(element, generation)) {
+                const displayUrl = await this.tryCreateDisplayUrl(doc, fetched, element, generation);
+                if (displayUrl) {
+                    return displayUrl;
+                }
+            }
+            return this.isDisplayGeneration(element, generation) ? originUrl : null;
         }
         const blob = await doc.fileParser.getFile(originUrl, doc.url, "blob");
+        if (!this.isDisplayGeneration(element, generation)) {
+            return null;
+        }
         if (!blob || blob.size <= 0) {
             return errorImageUrl;
         }
-        if (blob.type?.toLowerCase() == "image/svg+xml") {
-            return await this.resolveSvgBlobUrl(doc, blob, element);
+        const mime = await this.readBlobMime(blob);
+        if (mime === "image/svg+xml") {
+            return await this.resolveSvgBlobUrl(doc, blob, element, generation);
+        }
+        const displayUrl = await this.tryCreateDisplayUrl(doc, blob, element, generation);
+        if (displayUrl) {
+            return displayUrl;
+        }
+        if (!this.isDisplayGeneration(element, generation)) {
+            return null;
         }
         const blobUrl = URL.createObjectURL(blob);
         this.addBlobUrl(doc, blobUrl);
         return blobUrl;
     }
 
-    private async resolveSvgBlobUrl(doc: IHtmlDocument, blob: Blob, element: ImageElement): Promise<string> {
+    private async resolveSvgBlobUrl(doc: IHtmlDocument, blob: Blob, element: ImageElement, generation: number): Promise<string | null> {
         const svgXml = convertArrayBufferToString(await blob.arrayBuffer());
         const svgDoc = getFormatDocument(svgXml);
         const svgImage = svgDoc.querySelector("image");
@@ -932,15 +1404,20 @@ export class HtmlImageLoader implements IHtmlImageLoader {
         }
 
         let sizeSource: ImageBitmapSource | string = nestedUrl;
+        let nestedBlob: Blob | null = null;
         let resolvedUrl = nestedUrl;
         if (!checkIsAbsoluteUrl(nestedUrl)) {
-            const nestedBlob = await doc.fileParser.getFile(nestedUrl, doc.url, "blob");
-            if (!nestedBlob || nestedBlob.size <= 0) {
+            const loaded = await doc.fileParser.getFile(nestedUrl, doc.url, "blob");
+            if (!loaded || loaded.size <= 0) {
                 return errorImageUrl;
             }
-            resolvedUrl = URL.createObjectURL(nestedBlob);
-            this.addBlobUrl(doc, resolvedUrl);
-            sizeSource = nestedBlob;
+            nestedBlob = loaded;
+            sizeSource = loaded;
+        } else {
+            nestedBlob = await this.tryFetchImageBlob(nestedUrl);
+            if (nestedBlob) {
+                sizeSource = nestedBlob;
+            }
         }
 
         try {
@@ -960,6 +1437,19 @@ export class HtmlImageLoader implements IHtmlImageLoader {
             this.logger.error(e);
         }
 
+        if (nestedBlob && this.isDisplayGeneration(element, generation)) {
+            const displayUrl = await this.tryCreateDisplayUrl(doc, nestedBlob, element, generation);
+            if (displayUrl) {
+                return displayUrl;
+            }
+        }
+        if (!this.isDisplayGeneration(element, generation)) {
+            return null;
+        }
+        if (nestedBlob && !checkIsAbsoluteUrl(nestedUrl)) {
+            resolvedUrl = URL.createObjectURL(nestedBlob);
+            this.addBlobUrl(doc, resolvedUrl);
+        }
         return resolvedUrl;
     }
 
@@ -973,5 +1463,6 @@ export class HtmlImageLoader implements IHtmlImageLoader {
             this.revokeDocumentBlobUrls(doc);
         }
         this.blobUrls.clear();
+        this.pendingDisplayUrls.clear();
     }
 }

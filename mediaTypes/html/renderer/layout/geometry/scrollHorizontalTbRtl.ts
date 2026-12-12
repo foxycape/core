@@ -96,7 +96,7 @@ export const scrollHorizontalTbRtl: ILayoutGeometry = {
     viewport: {
         zeroWrapperMargins: false,
         contentsContainerWidthMode: "measured",
-        forceSingleColumn: false,
+        forceSingleColumn: true,
         contentWrapperWidthMode: "shadow",
         contentWrapperMinWidthMode: "shadow",
         contentWrapperHeightMode: "host",
