@@ -33,8 +33,10 @@ export interface IFileParser extends IDisposable {
     * Get a file stream from the package (returns Uint8Array by default)
     * @param key Remote file path or path relative to the package root
     * @param parentUrl Parent file path
+    * @param format Return format
+    * @param range Byte range within the resolved file, not the container. Omitted reads the whole file.
     */
-    getFile<T extends keyof ReturnFileFormatMap = 'uint8array'>(key: string, parentUrl?: string, format?: T): Promise<ReturnFileFormatMap[T]>;
+    getFile<T extends keyof ReturnFileFormatMap = 'uint8array'>(key: string, parentUrl?: string, format?: T, range?: FileByteRange): Promise<ReturnFileFormatMap[T]>;
 
     /**
      * Build an in-document navigation location
@@ -83,6 +85,29 @@ export interface IFileParser extends IDisposable {
      */
     getTextDocument(url: string): Promise<ITextDocument>
 }
+
+/**
+ * Half-open byte range `[startOffset, endOffset)` of the file `getFile` resolved.
+ * Offsets are within that file, not the surrounding package.
+ */
+export type FileByteRange = {
+    startOffset?: number;
+    endOffset?: number;
+};
+
+/** Return `[startOffset, endOffset)` of `bytes`. A missing bound uses the start or the end of `bytes`. */
+export const sliceFileBytes = (bytes: Uint8Array, range?: FileByteRange): Uint8Array => {
+    if (!range) {
+        return bytes;
+    }
+    const length = bytes.byteLength;
+    const start = Math.min(length, Math.max(0, range.startOffset ?? 0));
+    const end = Math.min(length, Math.max(start, range.endOffset ?? length));
+    if (start === 0 && end === length) {
+        return bytes;
+    }
+    return bytes.subarray(start, end);
+};
 
 export class SpineFile {
 

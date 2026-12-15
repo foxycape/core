@@ -6,7 +6,7 @@ import { isNullOrWhiteSpace } from "../../../kernal/common/text";
 import { checkIsAbsoluteUrl, checkIsBlobUrl, getFullUrl, getUrlFragment } from "../../../kernal/common/url";
 import { toBlob } from "../../../kernal/common/buffer";
 import { ITextDocument } from "../../../kernal/ITextDocument";
-import { IFileParser, Nav, SpineFile, DecryptFile, Metadata, FilePackage, ReturnFileFormatMap, FileLocation, NavPoint, SymbolType, FileLoadOptions, yieldToMain } from "../../../kernal";
+import { IFileParser, Nav, SpineFile, DecryptFile, Metadata, FilePackage, ReturnFileFormatMap, FileLocation, NavPoint, SymbolType, FileLoadOptions, yieldToMain, FileByteRange, sliceFileBytes } from "../../../kernal";
 import { FileUrlParserOptions, IFileUrlParser, UrlParseResult } from "../../../kernal/services/fileUrlParser/IFileUrlParser";
 import { IFileDecrypter } from "../../../kernal/services/file/IFileDecrypter";
 import { IFileProvider } from "../../../kernal/services/file/IFileProvider";
@@ -203,7 +203,7 @@ export abstract class BaseFileParser implements IFileParser {
         return spineFiles[0];
     }
 
-    async getFile<T extends keyof ReturnFileFormatMap = "uint8array">(key: string, parentUrl?: string, format?: T): Promise<ReturnFileFormatMap[T]> {
+    async getFile<T extends keyof ReturnFileFormatMap = "uint8array">(key: string, parentUrl?: string, format?: T, range?: FileByteRange): Promise<ReturnFileFormatMap[T]> {
         const data: ReturnFileFormatMap = {
             'arraybuffer': null,
             'blob': null,
@@ -212,45 +212,36 @@ export abstract class BaseFileParser implements IFileParser {
         if (!format) {
             format = 'uint8array' as T;
         }
-        if (format == 'uint8array' || format == 'arraybuffer') {
+        if (format == 'uint8array' || format == 'arraybuffer' || format == 'blob') {
             let bytesDataResult: { data: Uint8Array, type: string };
             try {
-                bytesDataResult = await this.getFileBytes(key, parentUrl)
+                bytesDataResult = await this.getFileBytes(key, parentUrl, range)
             }
             catch (e) {
                 bytesDataResult = { data: new Uint8Array(), type: '' }
             }
+            const bytes = sliceFileBytes(bytesDataResult.data, range)
             if (format == 'uint8array') {
-                data['uint8array'] = bytesDataResult.data;
+                data['uint8array'] = bytes;
+            }
+            else if (format == 'arraybuffer') {
+                data['arraybuffer'] = range ? copyArrayBuffer(bytes) : bytes.buffer as ArrayBuffer;
             }
             else {
-                data['arraybuffer'] = bytesDataResult.data.buffer as ArrayBuffer;
+                data['blob'] = toBlob(bytes, { type: bytesDataResult.type });
             }
             return data[format]
-        }
-        else {
-            if (format == 'blob') {
-                let blob: Blob
-                try {
-                    blob = await this.getFileBlob(key, parentUrl)
-                }
-                catch (e) {
-                    blob = toBlob(new Uint8Array());
-                }
-                data['blob'] = blob;
-                return data[format]
-            }
         }
         return null;
     }
 
 
-    protected async getFileBlob(key: string, parentUrl?: string): Promise<Blob> {
-        const { data, type } = await this.getFileBytes(key, parentUrl);
-        return toBlob(data, { type: type });
+    protected async getFileBlob(key: string, parentUrl?: string, range?: FileByteRange): Promise<Blob> {
+        const { data, type } = await this.getFileBytes(key, parentUrl, range);
+        return toBlob(sliceFileBytes(data, range), { type: type });
     }
 
-    protected async getFileBytes(key: string, parentUrl?: string): Promise<{ data: Uint8Array, type: string }> {
+    protected async getFileBytes(key: string, parentUrl?: string, _range?: FileByteRange): Promise<{ data: Uint8Array, type: string }> {
         if (isNullOrWhiteSpace(key)) {
             throw new Error("File url is empty");
         }
@@ -369,3 +360,10 @@ export abstract class BaseFileParser implements IFileParser {
         }
     }
 }
+
+const copyArrayBuffer = (bytes: Uint8Array): ArrayBuffer => {
+    if (bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength) {
+        return bytes.buffer as ArrayBuffer;
+    }
+    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+};
